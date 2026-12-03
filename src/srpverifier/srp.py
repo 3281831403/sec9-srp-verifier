@@ -64,15 +64,17 @@ def _digest_int(*parts):
 
 def group_key():
     """k, the digest of the padded group parameters."""
-    return _digest_int(G.to_bytes(1, "big"))
+    return _digest_int(N.to_bytes(N_BYTES, "big"), G.to_bytes(1, "big"))
 
 
 def username(name):
     """Canonical user name, lower case and bounded."""
     if not isinstance(name, str):
         raise ValueError(ERROR)
-    text = name.strip()
+    text = name.strip().lower()
     if not text:
+        raise ValueError(ERROR)
+    if len(text) > MAX_NAME:
         raise ValueError(ERROR)
     if text[0] == "." or text[-1] == ".":
         raise ValueError(ERROR)
@@ -87,7 +89,7 @@ def make_verifier(name, password, salt):
     if not isinstance(password, (bytes, bytearray)) or not password:
         raise ValueError(ERROR)
     salt_bytes = bytes(salt)
-    if len(salt_bytes) < SALT_LEN:
+    if len(salt_bytes) != SALT_LEN:
         raise ValueError(ERROR)
     x = _digest_int(salt_bytes, text.encode("ascii"), bytes(password))
     return {
@@ -110,7 +112,10 @@ def server_public(verifier, b, a_public):
     if not isinstance(b, int) or b < 1:
         raise ValueError(ERROR)
     B = (group_key() * verifier + pow(G, b, N)) % N
-    u = _digest_int(B.to_bytes(N_BYTES, "big"))
+    u = _digest_int(
+        (a_public % N).to_bytes(N_BYTES, "big"),
+        B.to_bytes(N_BYTES, "big"),
+    )
     return B, u
 
 
@@ -118,7 +123,7 @@ def server_key(a_public, record, b, u):
     """Server side session key: (A * v^u)^b."""
     if not 1 <= record["verifier"] < N:
         raise ValueError(ERROR)
-    inner = (a_public * record["verifier"]) % N
+    inner = (a_public * pow(record["verifier"], u, N)) % N
     secret = pow(inner, b, N)
     if secret == 0:
         raise ValueError(ERROR)
@@ -128,7 +133,7 @@ def server_key(a_public, record, b, u):
 def client_key(b_public, record, a, u):
     """Client side session key: (B - k * g^x)^(a + u * x)."""
     base = (b_public - group_key() * pow(G, record["x"], N)) % N
-    secret = pow(base, a + u, N)
+    secret = pow(base, a + u * record["x"], N)
     if secret == 0:
         raise ValueError(ERROR)
     return secret, hashlib.sha256(secret.to_bytes(N_BYTES, "big")).digest()
@@ -138,6 +143,7 @@ def make_proof(a_public, b_public, key):
     """Client proof over both public ephemerals and the key."""
     return hashlib.sha256(
         int(a_public).to_bytes(N_BYTES, "big")
+        + int(b_public).to_bytes(N_BYTES, "big")
         + bytes(key)
     ).digest()
 
@@ -180,18 +186,23 @@ def open_login_session(a_public, proof, record, b):
             raise ValueError(ERROR)
         if not isinstance(proof, (bytes, bytearray)):
             raise ValueError(ERROR)
-    except ValueError:
+    except (ValueError, TypeError):
         result["reason"] = "bad_record"
         return result
 
     result["stage"] = "verifier"
     verifier = record.get("verifier")
-    if not isinstance(verifier, int) or not verifier < N:
+    if (
+        not isinstance(verifier, int)
+        or isinstance(verifier, bool)
+        or not 1 <= verifier < N
+    ):
         result["stages"] = stages[:2]
         result["reason"] = "bad_verifier"
         return result
 
     result["stage"] = "ephemeral"
+    a_public = a_public % N
     if a_public == 0:
         result["stages"] = stages[:3]
         result["reason"] = "bad_ephemeral"
@@ -210,7 +221,6 @@ def open_login_session(a_public, proof, record, b):
         result["stages"] = stages[:4]
         result["reason"] = "bad_key"
         return result
-    result["session"] = hashlib.sha256(key + record["salt"]).digest()
 
     result["stage"] = "proof"
     expected = make_proof(a_public, b_public, key)
@@ -222,6 +232,7 @@ def open_login_session(a_public, proof, record, b):
     result["state"] = "authenticated"
     result["stage"] = "verdict"
     result["stages"] = stages
+    result["session"] = hashlib.sha256(key + record["salt"]).digest()
     result["digest"] = hashlib.sha256(
         expected + int(secret).to_bytes(N_BYTES, "big") + record["salt"]
     ).digest()
